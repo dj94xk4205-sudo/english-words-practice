@@ -25,8 +25,13 @@
   .pk-panel p:empty { display: none; }
   .recitation { max-width: 42rem; width:100%; margin:auto; overflow-wrap:anywhere; }
   .recitation h2 { margin-top:1rem; font-size:2rem; }
-  .recite-status { background:#fff5dd; padding:1rem; border-radius:.85rem; }
+  .recite-status { text-wrap:balance; background:#fff5dd; padding:1rem; border-radius:.85rem; }
   .recite-status strong { color:#795119; font-size:1.15rem; }
+  .recite-volume { display:block; max-width:15rem; margin:.65rem auto 0; accent-color:#36785d; }
+  @media (prefers-reduced-motion:no-preference) {
+    .recite-mic { display:inline-block; animation:recite-pulse .85s ease-in-out infinite alternate; }
+    @keyframes recite-pulse { to { opacity:.5; transform:scale(1.12); } }
+  }
   .recitation #audio-status:empty { display:none; }
   .practice-modes button { flex:1 1 9rem; padding-inline:.4rem; }
   .practice-modes { max-width:28rem; }
@@ -1704,30 +1709,103 @@ const SEED_LISTS = decodeCompact(rawSeed);
       }
       case 'audio-capture': return '找不到可用的麥克風，請檢查裝置連線及麥克風設定。';
       case 'network': return '語音辨識連線失敗，請檢查網路後再試一次。';
-      case 'no-speech': return '沒有聽到聲音，請靠近麥克風再念一次。';
       default: return '無法啟動語音辨識，請再試一次或改用聽音拼字。';
     }
+  }
+
+  let reciteAudio;
+  let reciteSound = true;
+  try { reciteSound = localStorage.getItem('reciteSound') !== 'false'; }
+  catch { /* Storage may be disabled. */ }
+
+  function unlockReciteAudio() {
+    try {
+      reciteAudio ??= new (window.AudioContext || window.webkitAudioContext)();
+      reciteAudio.resume().catch(() => {});
+    } catch { /* Recognition can work without Web Audio. */ }
+  }
+
+  function playReciteSound(correct) {
+    if (!reciteSound || !reciteAudio) return;
+    const ctx = reciteAudio;
+    const notes = correct ? [1047, 1319] : [220];
+    notes.forEach((frequency, i) => {
+      const tone = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = ctx.currentTime + i * .11;
+      const end = start + (correct ? .26 : .18);
+      tone.frequency.value = frequency;
+      gain.gain.setValueAtTime(0, start);
+      gain.gain.linearRampToValueAtTime(.18, start + .008);
+      gain.gain.exponentialRampToValueAtTime(.001, end);
+      tone.connect(gain);
+      gain.connect(ctx.destination);
+      tone.start(start);
+      tone.stop(end);
+    });
+  }
+
+  function releaseReciteMic(q) {
+    const mic = q.mic;
+    q.mic = null;
+    if (!mic) return;
+    cancelAnimationFrame(mic.frame);
+    mic.source?.disconnect();
+    mic.stream?.getTracks().forEach(track => track.stop());
+  }
+
+  function prepareReciteMic(q) {
+    if (game.directRecognition || !navigator.mediaDevices?.getUserMedia) return;
+    if (q.mic) return q.mic.ready;
+    const mic = q.mic = {};
+    mic.ready = (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        // Permission can arrive after navigation, replay or a cancelled attempt.
+        if (q.mic !== mic) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        mic.stream = stream;
+        mic.source = reciteAudio.createMediaStreamSource(stream);
+        const analyser = mic.analyser = reciteAudio.createAnalyser();
+        analyser.fftSize = 1024;
+        mic.source.connect(analyser);
+      } catch {
+        if (q.mic === mic) releaseReciteMic(q);
+      }
+    })();
+    return mic.ready;
+  }
+
+  function showReciteVolume(mic) {
+    const samples = new Uint8Array(mic.analyser.fftSize);
+    function update() {
+      mic.analyser.getByteTimeDomainData(samples);
+      let sum = 0;
+      for (const value of samples) sum += (value - 128) ** 2;
+      const bar = main.querySelector('.recite-volume');
+      if (bar) bar.value = Math.min(1, Math.sqrt(sum / samples.length) / 24);
+      mic.frame = requestAnimationFrame(update);
+    }
+    update();
   }
 
   function stopPracticeAudio() {
     if (!game?.recite) return stopWordSpeech();
     const q = game.question;
     clearTimeout(q.timer);
-    const recognition = q.recognition;
-    q.recognition = null;
-    if (recognition) {
-      try {
-        if (recognition.abort) recognition.abort();
-        else recognition.stop();
-      } catch { /* Already stopped. */ }
-    }
+    q.attempt?.cancel();
+    releaseReciteMic(q);
     stopWordSpeech();
     q.playing = false;
   }
 
   function startRecitation(words) {
     game = { recite: true, words: shuffle(words), index: 0, missed: [], question: {} };
+    if (recognitionAPI()) unlockReciteAudio();
     playRecitation();
+    if (recognitionAPI()) prepareReciteMic(game.question);
     window.scrollTo(0, 0);
   }
 
@@ -1753,43 +1831,136 @@ const SEED_LISTS = decodeCompact(rawSeed);
     catch { finished('語音播放失敗，請重播發音。'); }
   }
 
-  function listenRecitation() {
+  async function listenRecitation() {
     const q = game.question;
-    if (q.playing || q.recognition) return;
+    if (q.playing || q.attempt) return;
+    unlockReciteAudio();
     q.heard = q.error = '';
-    q.correct = false;
-    let recognition;
-    function finish(error, alternatives = []) {
-      // Ignore late events from a skipped question or a cancelled attempt.
-      if (game?.question !== q || q.recognition !== recognition) return;
+    q.correct = q.silent = false;
+    const alternatives = new Set();
+    const deadline = performance.now() + 14000;
+    let recognition, retryTimer, silenceTimer, fallbackTimer, stopTimer;
+    let retries = 0;
+    let transcript = '';
+    const attempt = q.attempt = { cancel, stop };
+    const active = () => q.attempt === attempt;
+
+    function abortRecognition() {
+      clearTimeout(fallbackTimer);
+      const previous = recognition;
+      recognition = null;
+      if (!previous) return;
+      try {
+        if (previous.abort) previous.abort();
+        else previous.stop();
+      } catch { /* Already stopped. */ }
+    }
+
+    function cancel() {
+      q.attempt = null;
+      clearTimeout(retryTimer);
+      clearTimeout(silenceTimer);
+      clearTimeout(stopTimer);
+      abortRecognition();
+    }
+
+    function finish(error) {
+      if (!active()) return;
       stopPracticeAudio();
-      q.heard = alternatives[0] || '';
       q.error = error ? recognitionError(error) : '';
-      q.correct = matchesRecitation(game.words[game.index].word, alternatives);
+      q.silent = !error && !alternatives.size;
+      if (!error && alternatives.size) {
+        const word = game.words[game.index].word;
+        const match = [...alternatives].find(text => matchesRecitation(word, [text]));
+        q.correct = !!match;
+        q.heard = match || transcript;
+        playReciteSound(q.correct);
+      }
       renderRecitation();
     }
-    try {
-      const Recognition = recognitionAPI();
-      recognition = new Recognition();
-      q.recognition = recognition;
-      recognition.lang = 'en-US';
-      recognition.continuous = false;
-      recognition.interimResults = false;
-      recognition.maxAlternatives = 10;
-      recognition.onresult = event => {
-        const alternatives = Array.from(event.results).flatMap(result =>
-          Array.from(result, item => item.transcript.trim())).filter(Boolean);
-        finish(alternatives.length ? '' : 'no-speech', alternatives);
-      };
-      recognition.onerror = event => finish(event.error);
-      recognition.onend = () => finish('no-speech');
-      q.timer = setTimeout(() => finish('no-speech'), 9000);
-      recognition.start();
-    } catch (error) {
-      stopPracticeAudio();
-      q.error = recognitionError(error.name === 'NotAllowedError' ? 'not-allowed' : 'unknown');
+
+    function stop() {
+      if (!active() || attempt.stopping) return;
+      attempt.stopping = true;
+      if (!recognition) return finish();
+      // Give stop() a moment to deliver the last result, even on manual completion.
+      stopTimer = setTimeout(() => finish(), 450);
+      try { recognition.stop(); }
+      catch { finish(); }
     }
+
+    function retry(error) {
+      if (attempt.stopping || alternatives.size) return finish();
+      const held = !!q.mic?.stream;
+      if (held) {
+        game.directRecognition = true;
+        releaseReciteMic(q);
+      }
+      abortRecognition();
+      if ((!held && error) || retries >= 3 || performance.now() + 200 >= deadline) return finish(error);
+      retries++;
+      attempt.ready = false;
+      renderRecitation();
+      retryTimer = setTimeout(start, 200);
+    }
+
+    function start() {
+      if (!active() || attempt.stopping) return;
+      if (performance.now() >= deadline) return finish();
+      try {
+        const Recognition = recognitionAPI();
+        const current = recognition = new Recognition();
+        const valid = () => active() && recognition === current;
+        current.lang = 'en-US';
+        current.continuous = false;
+        current.interimResults = true;
+        current.maxAlternatives = 10;
+        current.onstart = current.onaudiostart = () => {
+          if (!valid() || attempt.ready) return;
+          attempt.ready = true;
+          renderRecitation();
+        };
+        current.onresult = event => {
+          if (!valid()) return;
+          for (const result of Array.from(event.results)) {
+            const texts = Array.from(result, item => item.transcript.trim()).filter(Boolean);
+            if (!texts.length) continue;
+            transcript = texts[0];
+            for (const text of texts) alternatives.add(text);
+          }
+          if (!alternatives.size || attempt.stopping) return;
+          clearTimeout(fallbackTimer);
+          clearTimeout(silenceTimer);
+          silenceTimer = setTimeout(stop, 1700);
+        };
+        current.onerror = event => {
+          if (!valid()) return;
+          if (event.error === 'no-speech') retry();
+          else if (attempt.stopping) finish();
+          else if (['not-allowed', 'service-not-allowed', 'network'].includes(event.error)) finish(event.error);
+          else retry(event.error);
+        };
+        current.onend = () => {
+          if (!valid()) return;
+          recognition = null;
+          retry();
+        };
+        // Some mobile browsers open the recognizer but never deliver audio alongside a stream.
+        if (q.mic) fallbackTimer = setTimeout(() => retry(), 5500);
+        current.start();
+      } catch (error) {
+        if (error.name === 'NotAllowedError') finish('not-allowed');
+        else retry('unknown');
+      }
+    }
+
     renderRecitation();
+    q.timer = setTimeout(stop, 14000);
+    const ready = prepareReciteMic(q);
+    if (ready) await ready;
+    if (!active()) return;
+    if (q.mic) showReciteVolume(q.mic);
+    start();
   }
 
   function advanceRecitation() {
@@ -1806,6 +1977,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
     const { words, index, missed, question: q } = game;
     const entry = words[index];
     const back = button('返回單字表', 'exit');
+    const sound = button('🔔 音效：' + (reciteSound ? '開' : '關'), 'recite-sound');
     const spelling = button('改用聽音拼字', 'recite-spelling');
     if (!entry) {
       main.innerHTML = `<section class="panel result stack"><h1>背誦完成！</h1>
@@ -1813,7 +1985,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
         ${missed.length ? `<h2>要再練的單字</h2><ul class="word-list">${missed.map(word =>
           `<li><strong lang="en">${esc(word.word)}</strong><span>${esc(word.translation || '尚無翻譯')}</span></li>`).join('')}</ul>` : ''}
         <div class="actions">${button('再背誦一次', 'recite-again', 'primary')}
-        ${missed.length ? button('只背錯的單字', 'recite-missed') : ''}${back}</div></section>`;
+        ${missed.length ? button('只背錯的單字', 'recite-missed') : ''}${sound}${back}</div></section>`;
       return;
     }
     if (!recognitionAPI()) {
@@ -1824,8 +1996,12 @@ const SEED_LISTS = decodeCompact(rawSeed);
     }
     // Imported translations may include the English spelling.
     const meaning = (entry.translation || '').normalize('NFKC').replace(/\p{Script=Latin}+/gu, '').trim();
-    const status = q.playing ? '正在播放發音…' : q.recognition ? '請念出來…'
-      : q.correct ? '答對！' : q.heard || q.error ? '再試一次' : '聽完發音，按「開始念」跟著念。';
+    const listening = q.attempt?.ready;
+    const status = q.playing ? '正在播放發音…'
+      : listening ? '<span class="recite-mic" aria-hidden="true">🎤</span> 正在收音，請念出來'
+      : q.attempt ? '正在準備麥克風…'
+      : q.silent ? '沒聽到，請再念一次，靠近一點大聲念'
+      : q.error ? esc(q.error) : q.correct ? '答對！' : q.heard ? '再試一次' : '聽完發音，按「開始念」跟著念。';
     main.innerHTML = `<div class="stack"><div class="heading"><h1>聽音背誦</h1>${back}</div>
       <section class="panel practice stack recitation">
         <div class="heading"><strong>第 ${index + 1} 題</strong><span>共 ${words.length} 題</span></div>
@@ -1833,12 +2009,13 @@ const SEED_LISTS = decodeCompact(rawSeed);
         <h2>${esc(/\p{Script=Han}/u.test(meaning) ? meaning : '尚無翻譯')}</h2>
         <div role="status" class="recite-status"><strong>${status}</strong>
         ${q.heard ? `<p>聽到的是：<span lang="en">${esc(q.heard)}</span></p>` : ''}
-        ${q.error ? `<p>${esc(q.error)}</p>` : ''}</div>
+        ${listening && q.mic?.analyser ? '<progress class="recite-volume" aria-label="麥克風音量" value="0" max="1"></progress>' : ''}</div>
         <p id="audio-status" class="muted">${esc(q.audioError)}</p>
         <div class="actions listen">${button('重播發音', 'recite-replay')}
-        <button type="button" class="${q.correct ? '' : 'primary'}" data-action="recite-listen" ${q.playing || q.recognition ? 'disabled' : ''}>🎤 ${q.recognition ? '辨識中' : q.heard || q.error ? '再念一次' : '開始念'}</button>
+        ${q.attempt ? button('念完了', 'recite-stop', 'primary') :
+          `<button type="button" class="${q.correct ? '' : 'primary'}" data-action="recite-listen" ${q.playing ? 'disabled' : ''}>🎤 ${q.heard || q.error || q.silent ? '再念一次' : '開始念'}</button>`}
         ${q.correct ? button('下一題', 'recite-next', 'primary') : button('跳過', 'recite-next')}</div>
-        <p class="muted">背誦不計入排行榜</p>
+        <div class="actions listen">${sound}<span class="muted">背誦不計入排行榜</span></div>
         ${q.error ? `<div class="actions listen">${spelling}</div>` : ''}
       </section></div>`;
   }
@@ -2212,6 +2389,14 @@ const SEED_LISTS = decodeCompact(rawSeed);
       case 'recite-again': startRecitation(game.words); break;
       case 'recite-missed': startRecitation(game.missed); break;
       case 'recite-listen': listenRecitation(); break;
+      case 'recite-stop': game.question.attempt?.stop(); break;
+      case 'recite-sound':
+        reciteSound = !reciteSound;
+        if (reciteSound) unlockReciteAudio();
+        try { localStorage.setItem('reciteSound', String(reciteSound)); }
+        catch { /* Keep the setting for this page. */ }
+        renderRecitation();
+        break;
       case 'recite-replay': playRecitation(); break;
       case 'recite-next': advanceRecitation(); break;
       case 'recite-spelling':
