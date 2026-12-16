@@ -23,6 +23,13 @@
   .pk-choices, .pk-progress { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
   .pk-progress progress { display: block; margin-block: .35rem; }
   .pk-panel p:empty { display: none; }
+  .recitation { max-width: 42rem; width:100%; margin:auto; overflow-wrap:anywhere; }
+  .recitation h2 { margin-top:1rem; font-size:2rem; }
+  .recite-status { background:#fff5dd; padding:1rem; border-radius:.85rem; }
+  .recite-status strong { color:#795119; font-size:1.15rem; }
+  .recitation #audio-status:empty { display:none; }
+  .practice-modes button { flex:1 1 9rem; padding-inline:.4rem; }
+  .practice-modes { max-width:28rem; }
 </style>
 </head>
 <body>
@@ -426,7 +433,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
     utterance = undefined;
   }
 
-  function speakWord() {
+  function speakWord(onFinished) {
     stopWordSpeech();
     const entry = game?.words[game.index];
     const speech = window.speechSynthesis;
@@ -434,7 +441,8 @@ const SEED_LISTS = decodeCompact(rawSeed);
     if (!entry || !status) return;
     status.textContent = '';
     if (!speech || !window.SpeechSynthesisUtterance) {
-      status.textContent = '此瀏覽器無法朗讀。可以顯示答案並跳過。';
+      if (onFinished) onFinished('此瀏覽器無法朗讀，請檢查語音設定。');
+      else status.textContent = '此瀏覽器無法朗讀。可以顯示答案並跳過。';
       return;
     }
     const token = audioToken;
@@ -445,6 +453,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
         || voices.find(item => item.lang.toLowerCase().split(/[-_]/)[0] === lang.split('-')[0]);
       if (!voice) {
         status.textContent = language === 'en-US' ? '找不到裝置內建的英文語音。' : '找不到裝置內建的中文語音。';
+        onFinished?.(status.textContent);
         return;
       }
       utterance = new SpeechSynthesisUtterance(value);
@@ -457,12 +466,15 @@ const SEED_LISTS = decodeCompact(rawSeed);
         next?.();
       };
       utterance.onerror = () => {
-        if (token === audioToken) status.textContent = '語音播放失敗，請重播或顯示答案。';
+        if (token !== audioToken) return;
+        if (onFinished) onFinished('語音播放失敗，請重播發音。');
+        else status.textContent = '語音播放失敗，請重播或顯示答案。';
       };
       speech.speak(utterance);
     }
     line(entry.word, 'en-US', () => {
-      if (game.translation && entry.translation.trim()) line(entry.translation, 'zh-TW');
+      if (onFinished) onFinished();
+      else if (game.translation && entry.translation.trim()) line(entry.translation, 'zh-TW');
     });
   }
 
@@ -586,8 +598,10 @@ const SEED_LISTS = decodeCompact(rawSeed);
       <div class="heading"><div>${list.level ? `<p class="eyebrow">${(page === 'contest' ? contestLevels : LEVELS)[list.level]}</p>` : ''}
       <h1>${esc(list.name)}</h1><p class="muted">${list.words.length} 個單字</p></div>
       <div class="actions">${button('重新命名', 'rename-list')}${button('刪除單字表', 'delete-list', 'danger')}</div></div>
-      <form class="panel stack" data-form="practice"><h2>聽音拼字</h2>${translationChoice()}
-      <div class="actions"><button class="primary" ${list.words.length ? '' : 'disabled'}>開始聽音拼字</button></div></form>
+      <form class="panel stack" data-form="practice"><h2>聽音練習</h2>${translationChoice()}
+      <div class="actions practice-modes"><button class="primary" ${list.words.length ? '' : 'disabled'}>開始聽音拼字</button>
+      <button type="button" class="primary" data-action="recite-start" ${list.words.length ? '' : 'disabled'}>🎤 開始聽音背誦</button></div>
+      <p class="muted">翻譯選項只適用於拼字。背誦會顯示中文意思，不計入排行榜。</p></form>
       <section class="panel stack"><div class="heading"><h2>單字列表</h2>
       <div class="actions">${button('手動新增單字', 'add-word')}<a class="button" href="#import/${page}/${list.id}">貼上文字匯入</a></div></div>
       ${list.words.length ? `<ul class="word-list">${list.words.map(word =>
@@ -1374,7 +1388,8 @@ const SEED_LISTS = decodeCompact(rawSeed);
       else link.removeAttribute('aria-current');
     });
     if (game) {
-      renderGame();
+      if (game.recite) renderRecitation();
+      else renderGame();
       return;
     }
     const views = {
@@ -1385,7 +1400,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
 
   function navigate() {
     clearTimeout(questionTimer);
-    stopWordSpeech();
+    stopPracticeAudio();
     if (dialog.open) dialog.close();
     game = undefined;
     const [target, detail, targetList] = location.hash.slice(1).split('/');
@@ -1454,7 +1469,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
     readChallengers();
     const player = activeChallenger();
     modal('你是哪位挑戰者？', `${player ? `<p>目前挑戰者：<strong>${esc(player.name)}</strong></p>` : ''}
-      ${game && game.words[game.index] ? '<p>切換後，從下一題開始使用新挑戰者。</p>' : ''}
+      ${game && !game.recite && game.words[game.index] ? '<p>切換後，從下一題開始使用新挑戰者。</p>' : ''}
       ${challengerChoices()}
       ${player ? `<div class="actions">${button('重新命名', 'rename-challenger', '', player.id)}
       ${button('刪除挑戰者', 'delete-challenger', 'danger', player.id)}</div>` : ''}
@@ -1637,6 +1652,195 @@ const SEED_LISTS = decodeCompact(rawSeed);
       for (const row of rows) list.words.push({ ...row, id: id() });
       location.hash = route(list.area, list.id);
     }, '確認匯入');
+  }
+
+  const homophones = [
+    ['two', 'to', 'too'], ['one', 'won'], ['see', 'sea'], ['sun', 'son'],
+    ['write', 'right'], ['hear', 'here'], ['know', 'no'], ['four', 'for'],
+    ['there', 'their', 'theyre'], ['blue', 'blew'], ['eight', 'ate']
+  ];
+
+  function normalizeRecitation(text) {
+    return text.normalize('NFKC').toLowerCase().replace(/['’]/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  }
+
+  function closeEnough(target, candidate) {
+    if (candidate === target) return true;
+    if (homophones.some(group => group.includes(target) && group.includes(candidate))) return true;
+    const limit = target.length <= 3 ? 0 : target.length <= 7 ? 1 : 2;
+    if (!limit || Math.abs(target.length - candidate.length) > limit) return false;
+
+    // Levenshtein distance needs only the preceding row.
+    let previous = Array.from({ length: target.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= candidate.length; i++) {
+      const row = [i];
+      for (let j = 1; j <= target.length; j++) {
+        row[j] = Math.min(row[j - 1] + 1, previous[j] + 1,
+          previous[j - 1] + Number(candidate[i - 1] !== target[j - 1]));
+      }
+      previous = row;
+    }
+    return previous[target.length] <= limit;
+  }
+
+  function matchesRecitation(word, alternatives) {
+    const target = normalizeRecitation(word).replaceAll(' ', '');
+    return !!target && alternatives.some(text => {
+      const tokens = normalizeRecitation(text).split(' ');
+      return [...tokens, tokens.join('')].some(token => token && closeEnough(target, token));
+    });
+  }
+
+  const recognitionAPI = () => window.SpeechRecognition || window.webkitSpeechRecognition;
+  function recognitionError(code) {
+    switch (code) {
+      case 'not-allowed': case 'service-not-allowed': {
+        const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+          || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        return '尚未允許使用麥克風，請在瀏覽器的網站設定中允許使用麥克風。'
+          + (ios && code === 'service-not-allowed'
+            ? '請到「設定 → Siri 與搜尋」開啟 Siri，並在「設定 → 一般 → 鍵盤」開啟「啟用聽寫」。' : '');
+      }
+      case 'audio-capture': return '找不到可用的麥克風，請檢查裝置連線及麥克風設定。';
+      case 'network': return '語音辨識連線失敗，請檢查網路後再試一次。';
+      case 'no-speech': return '沒有聽到聲音，請靠近麥克風再念一次。';
+      default: return '無法啟動語音辨識，請再試一次或改用聽音拼字。';
+    }
+  }
+
+  function stopPracticeAudio() {
+    if (!game?.recite) return stopWordSpeech();
+    const q = game.question;
+    clearTimeout(q.timer);
+    const recognition = q.recognition;
+    q.recognition = null;
+    if (recognition) {
+      try {
+        if (recognition.abort) recognition.abort();
+        else recognition.stop();
+      } catch { /* Already stopped. */ }
+    }
+    stopWordSpeech();
+    q.playing = false;
+  }
+
+  function startRecitation(words) {
+    game = { recite: true, words: shuffle(words), index: 0, missed: [], question: {} };
+    playRecitation();
+    window.scrollTo(0, 0);
+  }
+
+  function playRecitation() {
+    stopPracticeAudio();
+    const q = game.question;
+    q.playing = !!recognitionAPI();
+    q.audioError = '';
+    renderRecitation();
+    if (!q.playing) return;
+    function finished(message = '') {
+      if (game?.question !== q || !q.playing) return;
+      clearTimeout(q.timer);
+      q.playing = false;
+      q.audioError = message;
+      renderRecitation();
+    }
+    q.timer = setTimeout(() => {
+      stopWordSpeech();
+      finished('播放逾時，請重播發音。');
+    }, 10000);
+    try { speakWord(finished); }
+    catch { finished('語音播放失敗，請重播發音。'); }
+  }
+
+  function listenRecitation() {
+    const q = game.question;
+    if (q.playing || q.recognition) return;
+    q.heard = q.error = '';
+    q.correct = false;
+    let recognition;
+    function finish(error, alternatives = []) {
+      // Ignore late events from a skipped question or a cancelled attempt.
+      if (game?.question !== q || q.recognition !== recognition) return;
+      stopPracticeAudio();
+      q.heard = alternatives[0] || '';
+      q.error = error ? recognitionError(error) : '';
+      q.correct = matchesRecitation(game.words[game.index].word, alternatives);
+      renderRecitation();
+    }
+    try {
+      const Recognition = recognitionAPI();
+      recognition = new Recognition();
+      q.recognition = recognition;
+      recognition.lang = 'en-US';
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 10;
+      recognition.onresult = event => {
+        const alternatives = Array.from(event.results).flatMap(result =>
+          Array.from(result, item => item.transcript.trim())).filter(Boolean);
+        finish(alternatives.length ? '' : 'no-speech', alternatives);
+      };
+      recognition.onerror = event => finish(event.error);
+      recognition.onend = () => finish('no-speech');
+      q.timer = setTimeout(() => finish('no-speech'), 9000);
+      recognition.start();
+    } catch (error) {
+      stopPracticeAudio();
+      q.error = recognitionError(error.name === 'NotAllowedError' ? 'not-allowed' : 'unknown');
+    }
+    renderRecitation();
+  }
+
+  function advanceRecitation() {
+    stopPracticeAudio();
+    if (!game.question.correct) game.missed.push(game.words[game.index]);
+    game.index++;
+    game.question = {};
+    if (game.index < game.words.length) playRecitation();
+    else renderRecitation();
+    window.scrollTo(0, 0);
+  }
+
+  function renderRecitation() {
+    const { words, index, missed, question: q } = game;
+    const entry = words[index];
+    const back = button('返回單字表', 'exit');
+    const spelling = button('改用聽音拼字', 'recite-spelling');
+    if (!entry) {
+      main.innerHTML = `<section class="panel result stack"><h1>背誦完成！</h1>
+        <p class="score">答對 <strong>${words.length - missed.length}</strong> 題，再試一次 <strong>${missed.length}</strong> 題</p>
+        ${missed.length ? `<h2>要再練的單字</h2><ul class="word-list">${missed.map(word =>
+          `<li><strong lang="en">${esc(word.word)}</strong><span>${esc(word.translation || '尚無翻譯')}</span></li>`).join('')}</ul>` : ''}
+        <div class="actions">${button('再背誦一次', 'recite-again', 'primary')}
+        ${missed.length ? button('只背錯的單字', 'recite-missed') : ''}${back}</div></section>`;
+      return;
+    }
+    if (!recognitionAPI()) {
+      main.innerHTML = `<section class="panel stack"><h1>聽音背誦</h1>
+        <p role="alert">這個瀏覽器不支援語音辨識，請改用電腦或 Android 的 Chrome，或使用聽音拼字。</p>
+        <div class="actions">${spelling}${back}</div></section>`;
+      return;
+    }
+    // Imported translations may include the English spelling.
+    const meaning = (entry.translation || '').normalize('NFKC').replace(/\p{Script=Latin}+/gu, '').trim();
+    const status = q.playing ? '正在播放發音…' : q.recognition ? '請念出來…'
+      : q.correct ? '答對！' : q.heard || q.error ? '再試一次' : '聽完發音，按「開始念」跟著念。';
+    main.innerHTML = `<div class="stack"><div class="heading"><h1>聽音背誦</h1>${back}</div>
+      <section class="panel practice stack recitation">
+        <div class="heading"><strong>第 ${index + 1} 題</strong><span>共 ${words.length} 題</span></div>
+        <progress value="${index + Number(!!q.correct)}" max="${words.length}" aria-label="練習進度"></progress>
+        <h2>${esc(/\p{Script=Han}/u.test(meaning) ? meaning : '尚無翻譯')}</h2>
+        <div role="status" class="recite-status"><strong>${status}</strong>
+        ${q.heard ? `<p>聽到的是：<span lang="en">${esc(q.heard)}</span></p>` : ''}
+        ${q.error ? `<p>${esc(q.error)}</p>` : ''}</div>
+        <p id="audio-status" class="muted">${esc(q.audioError)}</p>
+        <div class="actions listen">${button('重播發音', 'recite-replay')}
+        <button type="button" class="${q.correct ? '' : 'primary'}" data-action="recite-listen" ${q.playing || q.recognition ? 'disabled' : ''}>🎤 ${q.recognition ? '辨識中' : q.heard || q.error ? '再念一次' : '開始念'}</button>
+        ${q.correct ? button('下一題', 'recite-next', 'primary') : button('跳過', 'recite-next')}</div>
+        <p class="muted">背誦不計入排行榜</p>
+        ${q.error ? `<div class="actions listen">${spelling}</div>` : ''}
+      </section></div>`;
   }
 
   function practicePool(lists) {
@@ -2004,6 +2208,16 @@ const SEED_LISTS = decodeCompact(rawSeed);
         (main.querySelector('[data-row="' + target + '"] input') || main.querySelector('[data-action="draft-add"]')).focus();
         break;
       case 'draft-back': draftOpen = false; render(); break;
+      case 'recite-start': startRecitation(currentList.words); break;
+      case 'recite-again': startRecitation(game.words); break;
+      case 'recite-missed': startRecitation(game.missed); break;
+      case 'recite-listen': listenRecitation(); break;
+      case 'recite-replay': playRecitation(); break;
+      case 'recite-next': advanceRecitation(); break;
+      case 'recite-spelling':
+        stopPracticeAudio();
+        startGame(practicePool([currentList]), currentList.words.length, true, false);
+        break;
       case 'replay': speakWord(); break;
       case 'stop': stopWordSpeech(); break;
       case 'tile': tapTile(trigger); break;
@@ -2012,7 +2226,7 @@ const SEED_LISTS = decodeCompact(rawSeed);
       case 'skip': skipQuestion(); break;
       case 'exit':
         clearTimeout(questionTimer);
-        stopWordSpeech();
+        stopPracticeAudio();
         game = undefined;
         render();
         break;
@@ -2032,10 +2246,10 @@ const SEED_LISTS = decodeCompact(rawSeed);
   window.addEventListener('hashchange', navigate);
   window.addEventListener('pagehide', () => {
     pkStop();
-    stopWordSpeech();
+    stopPracticeAudio();
   });
   window.addEventListener('pageshow', event => {
-    if (event.persisted && page === 'pk') render();
+    if (event.persisted && (page === 'pk' || game?.recite)) render();
   });
   navigate();
 })();
